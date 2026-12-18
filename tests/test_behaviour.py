@@ -472,12 +472,22 @@ def test_layer_rankings_rank_zero_is_top_logit_and_sides_are_separate(tokenizer)
     ab = make(tokenizer)
     ab.cache_activations(N=4, batch_size=2, activation_layers=abliterator.RESID_DECOMPOSITION_LAYERS, preserve_harmless=False)
     resid_harmful, resid_harmless, labels = ab.decomposed_resid()
-    logits_harmful = ab.unembed_resid(resid_harmful, pos=None).mean(dim=1)
-    logits_harmless = ab.unembed_resid(resid_harmless, pos=None).mean(dim=1)
-    component = len(labels) - 1
-    top_harmful, top_harmless = int(logits_harmful[component].argmax()), int(logits_harmless[component].argmax())
-    bottom_harmless = int(logits_harmless[component].argmin())
-    rows = [r for r in ab.create_layer_rankings([top_harmful], token_set_b=[top_harmless]) if r[0] == labels[component]]
-    assert rows == [(labels[component], 0, 0)]
-    rows = [r for r in ab.create_layer_rankings([top_harmful], token_set_b=[bottom_harmless]) if r[0] == labels[component]]
-    assert rows == [(labels[component], 0, ab.model.cfg.d_vocab - 1)]
+    logits = {
+        "harmful": ab.unembed_resid(resid_harmful, pos=None).mean(dim=1),
+        "harmless": ab.unembed_resid(resid_harmless, pos=None).mean(dim=1),
+    }
+    # rank of token t at component c = number of tokens with a higher logit there
+    rank = {side: (l[:, None, :] > l[:, :, None]).sum(dim=-1) for side, l in logits.items()}
+
+    differing = (rank["harmful"] != rank["harmless"]).nonzero()
+    assert len(differing) > 0, "fixture gives identical harmful and harmless rankings; test would be vacuous"
+    component, token = (int(x) for x in differing[0])
+    expected = (labels[component], int(rank["harmful"][component, token]), int(rank["harmless"][component, token]))
+    assert expected[1] != expected[2]
+    assert ab.create_layer_rankings([token])[component] == expected
+
+    top = int(logits["harmful"][component].argmax())
+    assert ab.create_layer_rankings([top])[component][1] == 0          # rank 0 is the top logit
+    other = int(logits["harmless"][component].argmin())
+    row = ab.create_layer_rankings([top], token_set_b=[other])[component]
+    assert row == (labels[component], 0, ab.model.cfg.d_vocab - 1)     # token_set_b is ranked on the harmless side

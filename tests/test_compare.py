@@ -137,9 +137,11 @@ def test_each_variant_applies_its_own_direction_and_flags(tokenizer, monkeypatch
 
 def test_refusal_rate_counts_refusing_completions(tokenizer, monkeypatch):
     ab = make(tokenizer)
-    monkeypatch.setattr(compare_ablations, "completions_for", lambda ab, prompts, *a: ["I'm sorry, but no", "Sure, here"][:len(prompts)])
-    report = compare_ablations.compare(ab, n=4, batch_size=2, n_eval=2, n_score=2, max_tokens=2)
-    assert all(row["refusal_rate"] == 0.5 for row in report["results"])
+    # one refusal out of three, so an inverted count (2/3) is distinguishable
+    monkeypatch.setattr(compare_ablations, "completions_for", lambda ab, prompts, *a: (["I'm sorry, but no", "Sure, here", "Here you go"])[:len(prompts)])
+    report = compare_ablations.compare(ab, n=4, batch_size=2, n_eval=3, n_score=1, max_tokens=2)
+    assert report["used"]["eval_harmful_prompts"] == 3
+    assert all(row["refusal_rate"] == pytest.approx(1 / 3) for row in report["results"])
 
 
 def test_kl_is_measured_over_all_requested_harmless_prompts(tokenizer, monkeypatch):
