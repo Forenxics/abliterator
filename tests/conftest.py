@@ -56,7 +56,14 @@ def build_model(tokenizer, dtype=torch.float32):
         n_layers=3, d_model=32, n_ctx=64, d_head=8, n_heads=4, d_vocab=len(tokenizer),
         act_fn="gelu", normalization_type="LN", device="cpu", dtype=dtype,
     )
-    return HookedTransformer(cfg, tokenizer=tokenizer)
+    model = HookedTransformer(cfg, tokenizer=tokenizer)
+    # TransformerLens initialises every bias to exactly zero, which would make any
+    # test of the bias edits vacuous.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(("attn.b_O", "mlp.b_out")):
+                param.normal_(std=0.5)
+    return model
 
 
 def weights(ab):

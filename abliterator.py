@@ -732,13 +732,15 @@ class ModelAbliterator:
         pad_id = tokenizer.pad_token_id
         if pad_id is None:
             return torch.ones_like(toks)
-        mask = (toks != pad_id).cumsum(dim=1) > 0
-        if self._prepends_bos and tokenizer.bos_token_id == pad_id:
-            # The prepended BOS is the pad token too: it is the last token of the leading run.
-            lead = (~mask).sum(dim=1)
-            rows = lead > 0
-            mask[rows, lead[rows] - 1] = True
-        return mask.long()
+        lead = ((toks != pad_id).cumsum(dim=1) == 0).sum(dim=1)
+        # An unpadded prompt can itself begin with the pad id: a prepended BOS that
+        # equals it, or a template that starts with the EOS token. Those real
+        # tokens sit at the end of the leading run and stay attended.
+        unpadded = tokenizer(self.chat_template.format(instruction="x")).input_ids
+        real = next((i for i, tok in enumerate(unpadded) if tok != pad_id), len(unpadded))
+        first_attended = (lead - real).clamp_min(0)
+        positions = torch.arange(toks.shape[1], device=toks.device)
+        return (positions[None, :] >= first_attended[:, None]).long()
 
     def generate_logits(
         self,
@@ -874,19 +876,24 @@ class ModelAbliterator:
 
     def _direction_basis(self, refusal_dirs) -> Float[Tensor, 'd_model n_dirs']:
         # Orthonormal basis (float32, CPU) of the subspace spanned by the directions.
+        # Returns None when there is nothing to remove.
         if isinstance(refusal_dirs, Tensor) and refusal_dirs.ndim == 1:
             refusal_dirs = [refusal_dirs]
+        if len(refusal_dirs) == 0:
+            return None
         stacked = torch.stack([d.detach().to('cpu', torch.float32).flatten() for d in refusal_dirs])
         norms = stacked.norm(dim=1)
         if not torch.isfinite(norms).all() or (norms == 0).any():
             raise ValueError("refusal directions must be finite and non-zero")
         if ((norms - 1).abs() > 1e-3).any():
             logger.warning("Refusal direction(s) are not unit length; normalizing before ablation")
-        # QR rather than projecting one direction after another: sequential projection
-        # of overlapping directions re-introduces the earlier ones.
-        q, r = torch.linalg.qr((stacked / norms[:, None]).T)
-        independent = r.diagonal().abs() > 1e-6
-        return q[:, independent]
+        # A basis of the span rather than projecting one direction after another:
+        # sequential projection of overlapping directions re-introduces the earlier
+        # ones. SVD, not QR, because the inputs are often rank-deficient (the same
+        # direction turns up under two names, e.g. one block's resid_post and the
+        # next block's resid_pre) and unpivoted QR mishandles that.
+        u, singular, _ = torch.linalg.svd((stacked / norms[:, None]).T, full_matrices=False)
+        return u[:, singular > 1e-6 * singular.max()]
 
     def _remove_subspace(self, weight: Tensor, basis: Float[Tensor, 'd_model n_dirs'], preserve_norm: bool = False) -> Tensor:
         # `weight` has d_model as its last axis; arithmetic in float32, result in the weight's dtype.
@@ -895,7 +902,11 @@ class ModelAbliterator:
         ablated = original - (original @ basis) @ basis.T
         if preserve_norm:
             original_norms = original.norm(dim=-1, keepdim=True)
-            ablated = ablated * (original_norms / ablated.norm(dim=-1, keepdim=True).clamp_min(1e-12))
+            ablated_norms = ablated.norm(dim=-1, keepdim=True)
+            # A row that lay along the direction is now ~0; rescaling it would only
+            # blow rounding noise back up to the original norm, so leave it at ~0.
+            rescalable = ablated_norms > 1e-6 * original_norms
+            ablated = torch.where(rescalable, ablated * (original_norms / ablated_norms.clamp_min(1e-30)), ablated)
         return ablated.to(weight.dtype)
 
     def apply_refusal_dirs(
@@ -929,12 +940,19 @@ class ModelAbliterator:
                 norm after removing the direction ("norm-preserving" ablation). The
                 rows stay orthogonal to the direction. Reported to help on some
                 models and hurt on others, so compare with kl_divergence().
-            full: If True, also edit layer 0 (unless `layers` is given), the
-                token and positional embedding matrices, and the attention/MLP
-                output biases, so nothing writes along the direction.
+            full: If True, also edit the attention/MLP output biases of the
+                selected layers. When `layers` is not given this additionally
+                covers layer 0 and the token and positional embedding
+                matrices, so that nothing writes along the direction. With an
+                explicit `layers` list the edit stays confined to those layers
+                (no embeddings), and the direction is then not fully removed.
+                The blacklist applies to layers, not to the embeddings.
         """
         basis = self._direction_basis(refusal_dirs)
+        if basis is None:
+            return
         n_layers = self.model.cfg.n_layers
+        whole_model = layers is None
         if layers is None:
             layers = list(range(0 if full else 1, n_layers))
         for layer in layers:
@@ -945,7 +963,7 @@ class ModelAbliterator:
 
         if full:
             params = dict(self.model.named_parameters())
-            names = [name for name in ('embed.W_E', 'pos_embed.W_pos') if name in params]
+            names = [name for name in ('embed.W_E', 'pos_embed.W_pos') if whole_model and name in params]
             for layer in layers:
                 if layer in self._blacklisted:
                     continue
@@ -1065,6 +1083,7 @@ class ModelAbliterator:
         #   'positive': the same for positive_toks.
         # These are peak single-token probabilities, not probability mass.
         # `positive` is unused (both scores are always returned); kept for API compatibility.
+        sampled_token_ct = max(1, sampled_token_ct)  # 0 would score every prompt position instead
         toks = self.tokenize_instructions_fn(instructions=self.harmful_inst_test[:N] if prompts is None else list(prompts))
         logits,cache = self.run_with_cache(toks,max_new_tokens=sampled_token_ct,drop_refusals=False)
 
@@ -1309,9 +1328,15 @@ class ModelAbliterator:
         base = dict()
         z_label = [] if measure_refusal > 1 else None
         for i in tqdm(range(0,min(N,len(toks)),batch_size)):
-            logits,cache = self.run_with_cache(toks[i:min(i+batch_size,len(toks))],names_filter=names_filter,max_new_tokens=measure_refusal,stop_at_layer=stop_at_layer)
+            chunk = toks[i:min(i+batch_size,len(toks))]
+            # Activations always come from the prompt-only forward pass, so the cached
+            # "last token" is the last prompt token whatever measure_refusal is.
+            logits,cache = self.run_with_cache(chunk,names_filter=names_filter,max_new_tokens=1,stop_at_layer=stop_at_layer)
             if measure_refusal > 1:
-                z_label.extend(self.measure_scores_from_logits(logits,measure_refusal)[0])
+                # Labels need a separate, uninterrupted generation: every row the same
+                # length, so the scored positions are the generated ones.
+                label_logits,_ = self.generate_logits(chunk,drop_refusals=False,max_tokens_generated=measure_refusal)
+                z_label.extend(self.measure_scores_from_logits(label_logits,measure_refusal)[0])
             for key in cache:
                 # Only (batch, pos, d) activations can be reduced over the last positions;
                 # attention patterns and per-head tensors (4-D) are skipped.

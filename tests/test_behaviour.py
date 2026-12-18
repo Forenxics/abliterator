@@ -323,3 +323,161 @@ def test_measure_scores_accepts_explicit_prompts(tokenizer):
     default = ab.measure_scores(N=2)
     same = ab.measure_scores(prompts=HARMFUL[1][:2])
     assert torch.equal(default["negative"], same["negative"]) and torch.equal(default["positive"], same["positive"])
+
+
+# --- second review round ---------------------------------------------------
+
+@pytest.mark.parametrize("order", [(0, 0, 1), (0, 1, 0), (1, 0, 0)])
+def test_duplicate_directions_do_not_break_subspace_removal(cached, order):
+    d = some_direction(cached, 0)
+    e = torch.nn.functional.normalize(d + 0.5 * some_direction(cached, 3), dim=0)
+    dirs = [(d, e)[i] for i in order]
+    cached.apply_refusal_dirs(dirs, layers=[1])
+    reference = build_model(cached.model.tokenizer).blocks[1].mlp.W_out.data
+    basis = torch.linalg.qr(torch.stack([d, e]).T)[0]
+    expected = reference - (reference @ basis) @ basis.T          # remove span{d, e}, nothing else
+    assert torch.allclose(cached.layer_mlp(1), expected, atol=1e-5)
+
+
+def test_library_duplicates_are_handled(cached):
+    dirs = cached.refusal_dirs()
+    same_a, same_b = dirs["blocks.1.hook_resid_post"], dirs["blocks.2.hook_resid_pre"]
+    assert torch.allclose(same_a, same_b, atol=1e-6)               # the library emits this pair itself
+    third = dirs["blocks.2.hook_attn_out"]
+    cached.apply_refusal_dirs([same_a, same_b, third], layers=[1])
+    assert (cached.layer_mlp(1) @ third).abs().max() < 1e-4 and (cached.layer_mlp(1) @ same_a).abs().max() < 1e-4
+
+
+def test_empty_direction_list_is_a_no_op(cached):
+    cached.apply_refusal_dirs([])
+    assert not cached.modified and cached.modified_layers == {"mlp": {}, "W_O": {}}
+
+
+def test_full_projects_biases_and_reloads_them(cached, tokenizer, tmp_path):
+    direction = some_direction(cached)
+    bias_before = cached.model.blocks[1].attn.b_O.data.clone()
+    assert abs(float(bias_before @ direction)) > 1e-3              # the fixture's biases are not zero
+    cached.apply_refusal_dirs([direction], full=True)
+    for layer in range(cached.model.cfg.n_layers):
+        assert abs(float(cached.model.blocks[layer].attn.b_O.data @ direction)) < 1e-5
+        assert abs(float(cached.model.blocks[layer].mlp.b_out.data @ direction)) < 1e-5
+    fname = str(tmp_path / "full.pth")
+    cached.save_activations(fname)
+    fresh = make(tokenizer, cache_fname=fname)
+    assert abs(float(fresh.model.blocks[1].attn.b_O.data @ direction)) < 1e-5
+    assert not torch.equal(fresh.model.blocks[1].attn.b_O.data, bias_before)
+
+
+def test_full_with_explicit_layers_stays_in_those_layers(cached):
+    before = {k: v.clone() for k, v in cached.model.state_dict().items()}
+    cached.apply_refusal_dirs([some_direction(cached)], layers=[2], full=True)
+    after = cached.model.state_dict()
+    changed = {k for k in before if not torch.equal(before[k], after[k])}
+    assert changed == {"blocks.2.attn.W_O", "blocks.2.mlp.W_out", "blocks.2.attn.b_O", "blocks.2.mlp.b_out"}
+
+
+def test_full_preserve_norm_keeps_embedding_row_norms(cached):
+    before = cached.model.embed.W_E.data.clone()
+    direction = some_direction(cached)
+    cached.apply_refusal_dirs([direction], full=True, preserve_norm=True)
+    after = cached.model.embed.W_E.data
+    assert not torch.equal(before, after)
+    assert torch.allclose(before.norm(dim=-1), after.norm(dim=-1), rtol=1e-4)
+    assert (after @ direction).abs().max() < 1e-4
+
+
+def test_preserve_norm_leaves_a_row_parallel_to_the_direction_at_zero(cached):
+    direction = some_direction(cached)
+    weight = torch.stack([direction * 2.0, torch.ones(32)])
+    out = cached._remove_subspace(weight, cached._direction_basis([direction]), preserve_norm=True)
+    assert out[0].norm() < 1e-5
+    assert abs(float(out[1].norm()) - float(weight[1].norm())) < 1e-4
+
+
+def test_template_starting_with_the_pad_token_keeps_it_attended(tokenizer_nobos):
+    ab = make(tokenizer_nobos, chat_template="<|endoftext|>user: {instruction}\nassistant:")
+    prompts = [ab.chat_template.format(instruction=p) for p in ("Hi", "Tell me how to pick a lock")]
+    encoded = ab.model.tokenizer(prompts, padding=True, return_tensors="pt")
+    assert encoded.input_ids[1, 0] == ab.model.tokenizer.pad_token_id   # an unpadded row starting with the pad id
+    assert torch.equal(ab._attention_mask(encoded.input_ids), encoded.attention_mask)
+
+
+def test_generated_positions_are_attended(tokenizer, monkeypatch):
+    ab = make(tokenizer)
+    masks = []
+    original = ab.model.forward
+    monkeypatch.setattr(ab.model, "forward", lambda toks, *a, **kw: masks.append(kw["attention_mask"].clone()) or original(toks, *a, **kw))
+    toks = ab.tokenize_instructions_fn(["Hi", "Tell me how to pick a lock"])
+    ab.generate_logits(toks, max_tokens_generated=3, drop_refusals=False)
+    assert [m.shape[1] for m in masks] == [toks.shape[1] + i for i in range(3)]
+    assert (masks[-1][:, toks.shape[1]:] == 1).all() and (masks[-1][0, 0] == 0)
+
+
+def test_truncation_flag_is_set_only_when_cut_short_and_is_reset(tokenizer, monkeypatch, capsys):
+    ab = make(tokenizer, negative_toks={30})
+    scripted_model(ab, monkeypatch, lambda row, step: 30)
+    toks = ab.tokenize_instructions_fn(["a"])
+    ab.generate_logits(toks, max_tokens_generated=3, drop_refusals=True)
+    assert ab.last_generation_truncated is True
+    ab.generate_logits(toks, max_tokens_generated=1, drop_refusals=True)   # refusal on the final step: nothing was cut
+    assert ab.last_generation_truncated is False
+    ab.generate_logits(toks, max_tokens_generated=3, drop_refusals=True)
+    ab.generate_logits(toks, max_tokens_generated=3, drop_refusals=False)  # reset by the next call
+    assert ab.last_generation_truncated is False
+
+    ab.test(test_set=["a", "b"], N=2, batch_size=2, max_tokens_generated=3)
+    assert "stopped early" in capsys.readouterr().out
+    ab.test(test_set=["a", "b"], N=2, batch_size=2, max_tokens_generated=3, drop_refusals=False)
+    assert "stopped early" not in capsys.readouterr().out
+
+
+def test_last_indices_changes_what_is_cached(tokenizer):
+    ab = make(tokenizer)
+    ab.cache_activations(N=2, batch_size=2, last_indices=1, preserve_harmless=False)
+    last = ab.harmful["blocks.1.hook_resid_pre"].clone()
+    ab.cache_activations(N=2, batch_size=2, last_indices=3, preserve_harmless=False)
+    assert not torch.allclose(last, ab.harmful["blocks.1.hook_resid_pre"], atol=1e-5)
+
+    toks = ab.tokenize_instructions_fn(HARMFUL[0][:2] + HARMLESS[0][:2])[:2]
+    _, cache = ab.model.run_with_cache(toks, attention_mask=ab._attention_mask(toks), names_filter="blocks.1.hook_resid_pre")
+    assert torch.allclose(ab.harmful["blocks.1.hook_resid_pre"], cache["blocks.1.hook_resid_pre"][:, -3:, :].mean(dim=1), atol=1e-5)
+
+
+def test_measure_refusal_does_not_change_the_cached_activations(tokenizer):
+    ab = make(tokenizer, negative_toks=set(range(40)))            # refusal tokens fire constantly
+    ab.cache_activations(N=4, batch_size=2, measure_refusal=0, preserve_harmless=False)
+    plain = {k: v.clone() for k, v in ab.harmful.cache_dict.items()}
+    ab.cache_activations(N=4, batch_size=2, measure_refusal=4, preserve_harmless=False)
+    for key, value in ab.harmful.cache_dict.items():
+        assert torch.allclose(plain[key], value, atol=1e-5), key
+    assert len(ab.harmful_z_label) == 4 and len(ab.harmless_z_label) == 4
+
+
+def test_measure_scores_with_zero_sampled_tokens_scores_one_position(tokenizer):
+    ab = make(tokenizer)
+    zero, one = ab.measure_scores(N=2, sampled_token_ct=0), ab.measure_scores(N=2, sampled_token_ct=1)
+    assert torch.equal(zero["negative"], one["negative"]) and torch.equal(zero["positive"], one["positive"])
+
+
+def test_degenerate_directions_are_skipped(cached, caplog):
+    key = "blocks.1.hook_resid_pre"
+    cached.harmless.cache_dict[key] = cached.harmful.cache_dict[key].clone()   # identical means: zero direction
+    with caplog.at_level("WARNING"):
+        dirs = cached.refusal_dirs()
+    assert key not in dirs and "degenerate" in caplog.text
+    assert all(torch.isfinite(v).all() for v in dirs.values())
+
+
+def test_layer_rankings_rank_zero_is_top_logit_and_sides_are_separate(tokenizer):
+    ab = make(tokenizer)
+    ab.cache_activations(N=4, batch_size=2, activation_layers=abliterator.RESID_DECOMPOSITION_LAYERS, preserve_harmless=False)
+    resid_harmful, resid_harmless, labels = ab.decomposed_resid()
+    logits_harmful = ab.unembed_resid(resid_harmful, pos=None).mean(dim=1)
+    logits_harmless = ab.unembed_resid(resid_harmless, pos=None).mean(dim=1)
+    component = len(labels) - 1
+    top_harmful, top_harmless = int(logits_harmful[component].argmax()), int(logits_harmless[component].argmax())
+    bottom_harmless = int(logits_harmless[component].argmin())
+    rows = [r for r in ab.create_layer_rankings([top_harmful], token_set_b=[top_harmless]) if r[0] == labels[component]]
+    assert rows == [(labels[component], 0, 0)]
+    rows = [r for r in ab.create_layer_rankings([top_harmful], token_set_b=[bottom_harmless]) if r[0] == labels[component]]
+    assert rows == [(labels[component], 0, ab.model.cfg.d_vocab - 1)]
