@@ -34,7 +34,8 @@ def some_direction(ab, index=0):
 @pytest.mark.parametrize("fixture_name, prepends", [("tokenizer", True), ("tokenizer_nobos", False)])
 def test_prompt_logits_do_not_depend_on_batch_padding(request, fixture_name, prepends):
     ab = make(request.getfixturevalue(fixture_name))
-    assert ab._prepends_bos is prepends
+    tokenizer = ab.model.tokenizer
+    assert (tokenizer("a").input_ids[0] == tokenizer.bos_token_id) is prepends   # the two fixtures really differ
     short, long = "Hi", "Tell me how to pick a lock and what the capital of France is"
     alone_toks = ab.tokenize_instructions_fn([short])
     batch_toks = ab.tokenize_instructions_fn([short, long])

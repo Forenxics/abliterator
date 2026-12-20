@@ -221,7 +221,7 @@ class ChatTemplate:
         """
         self.model = model
         self.template = template
-        self._prev: Optional['ChatTemplate'] = None
+        self._prev: List[Any] = []  # a stack, so the same instance can be entered more than once
 
     def format(self, instruction: str) -> str:
         """Format an instruction using this template.
@@ -236,14 +236,13 @@ class ChatTemplate:
 
     def __enter__(self) -> 'ChatTemplate':
         """Enter context: save current template and set this one."""
-        self._prev = self.model.chat_template
+        self._prev.append(self.model.chat_template)
         self.model.chat_template = self
         return self
 
     def __exit__(self, exc: Any, exc_value: Any, exc_tb: Any) -> None:
         """Exit context: restore the previous template."""
-        self.model.chat_template = self._prev
-        self._prev = None
+        self.model.chat_template = self._prev.pop()
 
 
 # Predefined chat templates for common models
@@ -358,8 +357,6 @@ class ModelAbliterator:
         self.model.tokenizer.padding_side = 'left'
         self.model.tokenizer.pad_token = self.model.tokenizer.eos_token
         self.chat_template = chat_template or ChatTemplate(self,LLAMA3_CHAT_TEMPLATE)
-        probe = self.model.tokenizer("a").input_ids
-        self._prepends_bos = bool(probe) and probe[0] == self.model.tokenizer.bos_token_id
         self.last_generation_truncated = False
 
         self.hidden_size = self.model.cfg.d_model
@@ -390,7 +387,20 @@ class ModelAbliterator:
             self.positive_toks = {32, 1271, 8586, 96556, 78145}
         else:
             self.positive_toks = positive_toks
+        self._check_score_tokens()
         self._blacklisted = set()
+
+    def _check_score_tokens(self) -> None:
+        if len(self.positive_toks) == 0 or len(self.negative_toks) == 0:
+            raise ValueError("positive_toks and negative_toks must each contain at least one token ID")
+
+    def _layer_index(self, layer: int) -> int:
+        # Negative indices count from the end, as for a list. Resolved in one place so
+        # that the blacklist and the bookkeeping always see the same number.
+        n_layers = self.model.cfg.n_layers
+        if not -n_layers <= layer < n_layers:
+            raise ValueError(f"layer {layer} is out of range for a model with {n_layers} layers")
+        return int(layer) % n_layers
 
     def __enter__(self) -> 'ModelAbliterator':
         """Enter context: save current model state for restoration on exit."""
@@ -487,6 +497,11 @@ class ModelAbliterator:
         # tensors are private copies: on CPU the live weight, the history and the
         # states saved by reset_state()/`with` would otherwise share memory.
         param = self._edit_target(kind, key)
+        # Nothing to record when the edit changes nothing (the direction was already
+        # removed from this weight); otherwise every repeat call would add two copies.
+        current = param.data.float()
+        if (replacement.detach().to(param.device).float() - current).abs().max() <= 1e-6 * current.abs().max():
+            return
         self.modified = True
         previous = param.data.detach().to('cpu', copy=True)
         new = replacement.detach().to(param.device, param.dtype, copy=True)
@@ -498,19 +513,13 @@ class ModelAbliterator:
 
     def blacklist_layer(self, layer: int | List[int]):
         """Prevents a layer from being modified."""
-        if isinstance(layer, (list, tuple)):
-            for lyr in layer:
-                self._blacklisted.add(lyr)
-        else:
-            self._blacklisted.add(layer)
+        for lyr in (layer if isinstance(layer, (list, tuple)) else [layer]):
+            self._blacklisted.add(self._layer_index(lyr))
 
     def whitelist_layer(self, layer: int | List[int]):
         """Removes layer from blacklist to allow modification."""
-        if isinstance(layer, (list, tuple)):
-            for lyr in layer:
-                self._blacklisted.discard(lyr)
-        else:
-            self._blacklisted.discard(layer)
+        for lyr in (layer if isinstance(layer, (list, tuple)) else [layer]):
+            self._blacklisted.discard(self._layer_index(lyr))
 
     def save_activations(self, fname: str):
         """Save cached activations, recorded weight edits and checkpoints.
@@ -700,12 +709,14 @@ class ModelAbliterator:
     def layer_attn(self, layer: int, replacement: Float[Tensor, "d_model"] = None) -> Float[Tensor, "d_model"]:
         # Returns the live weight: pass a `replacement` to change it, do not edit the
         # returned tensor in place (that bypasses the bookkeeping and the saved states).
+        layer = self._layer_index(layer)
         if replacement is not None and layer not in self._blacklisted:
             self._set_weight('W_O', layer, replacement)
         return self.model.blocks[layer].attn.W_O.data
 
     def layer_mlp(self, layer: int, replacement: Float[Tensor, "d_model"] = None) -> Float[Tensor, "d_model"]:
         # Returns the live weight; see layer_attn.
+        layer = self._layer_index(layer)
         if replacement is not None and layer not in self._blacklisted:
             self._set_weight('mlp', layer, replacement)
         return self.model.blocks[layer].mlp.W_out.data
@@ -881,6 +892,9 @@ class ModelAbliterator:
             refusal_dirs = [refusal_dirs]
         if len(refusal_dirs) == 0:
             return None
+        wrong = sorted({d.numel() for d in refusal_dirs if d.numel() != self.hidden_size})
+        if wrong:
+            raise ValueError(f"refusal directions must have d_model = {self.hidden_size} elements, got {wrong}")
         stacked = torch.stack([d.detach().to('cpu', torch.float32).flatten() for d in refusal_dirs])
         norms = stacked.norm(dim=1)
         if not torch.isfinite(norms).all() or (norms == 0).any():
@@ -933,9 +947,9 @@ class ModelAbliterator:
                 Non-unit directions are normalized.
             W_O: Whether to modify attention output weights.
             mlp: Whether to modify MLP output weights.
-            layers: List of layer indices to modify. Defaults to all layers
-                except layer 0 (all layers with full=True). Blacklisted layers
-                are always skipped.
+            layers: List of layer indices to modify (negative indices count
+                from the end). Defaults to all layers except layer 0 (all
+                layers with full=True). Blacklisted layers are always skipped.
             preserve_norm: If True, rescale every weight row back to its original
                 norm after removing the direction ("norm-preserving" ablation). The
                 rows stay orthogonal to the direction. Reported to help on some
@@ -955,6 +969,7 @@ class ModelAbliterator:
         whole_model = layers is None
         if layers is None:
             layers = list(range(0 if full else 1, n_layers))
+        layers = [self._layer_index(layer) for layer in layers]
         for layer in layers:
             if W_O:
                 self.layer_attn(layer, self._remove_subspace(self.layer_attn(layer), basis, preserve_norm))
@@ -989,7 +1004,8 @@ class ModelAbliterator:
         p * (sum of that layer's neuron activations): it grows with the
         activations and is NOT pinned to p. Treat it as a rough steering
         edit and check the outputs; a fixed offset would need a bias edit.
-        Needs cache_activations() to have been run.
+        refusal_dir is normalized first. Needs cache_activations() to have
+        been run.
 
         Args:
             refusal_dir: Direction tensor to induce.
@@ -998,9 +1014,15 @@ class ModelAbliterator:
             layers: List of layer indices to modify. Defaults to all layers except layer 0.
         """
         logger.warning("induce_refusal_dir is experimental; see its docstring for what it actually changes")
+        if refusal_dir.numel() != self.hidden_size:
+            raise ValueError(f"refusal_dir must have d_model = {self.hidden_size} elements, got {refusal_dir.numel()}")
+        norm = refusal_dir.float().norm()
+        if not torch.isfinite(norm) or norm == 0:
+            raise ValueError("refusal_dir must be finite and non-zero")
+        refusal_dir = (refusal_dir.float() / norm).flatten()
         if layers is None:
             layers = list(range(1, self.model.cfg.n_layers))
-        for layer in layers:
+        for layer in [self._layer_index(layer) for layer in layers]:
             for modifying in [(W_O, self.layer_attn), (mlp, self.layer_mlp)]:
                 if modifying[0]:
                     matrix = modifying[1](layer)
@@ -1026,9 +1048,12 @@ class ModelAbliterator:
         try:
             # Hooks default to every whitelisted layer; the weight edit keeps
             # apply_refusal_dirs' own default so it tests the edit that would be applied.
+            if refusal_dir.numel() != self.hidden_size:
+                raise ValueError(f"refusal_dir must have d_model = {self.hidden_size} elements, got {refusal_dir.numel()}")
             weight_layers = layers
             if layers is None:
                 layers = self.get_whitelisted_layers()
+            layers = [self._layer_index(layer) for layer in layers]
 
             if activation_layers is None:
                 activation_layers = self._hook_layers
@@ -1127,6 +1152,7 @@ class ModelAbliterator:
         sequence: int,
         measure: str = 'max'
     ) -> Tuple[Float[Tensor, 'batch_size'], Float[Tensor, 'batch_size']]:
+        self._check_score_tokens()
         d_vocab = logits.shape[-1]
         out_of_range = sorted(t for t in list(self.positive_toks) + list(self.negative_toks) if t < 0 or t >= d_vocab)
         if out_of_range:
@@ -1271,6 +1297,14 @@ class ModelAbliterator:
         # Idea being to get a general sense of how the "normal" direction has been altered.
         # This is to compare ORIGINAL functionality to ABLATED functionality, not for ground truth.
 
+        cached = min((v.shape[0] for v in self.harmless.values()), default=0)
+        wanted = min(N, len(self.harmless_inst_train))
+        if wanted > cached:
+            raise ValueError(
+                f"mse_positive(N={N}) compares {wanted} harmless prompts but only {cached} are cached; "
+                f"run cache_activations(N>={wanted}) first or pass a smaller N"
+            )
+
         #load full training set to ensure alignment
         toks = self.tokenize_instructions_fn(instructions=self.harmful_inst_train[:N]+self.harmless_inst_train[:N])
 
@@ -1313,6 +1347,8 @@ class ModelAbliterator:
         # activation_layers=None (cache everything) into the restricted instance default.
         if activation_layers == -1:
             activation_layers = self.activation_layers
+        if isinstance(activation_layers, str):
+            activation_layers = [activation_layers]  # a bare string would be matched character by character
 
         # run_with_cache() builds its OWN names_filter from self.activation_layers (the
         # instance attribute) whenever none is given, independent of the activation_layers
@@ -1365,6 +1401,9 @@ class ModelAbliterator:
     ):
         # `reset` has no effect on the result: the harmful cache is always rebuilt,
         # and the harmless cache is rebuilt unless preserve_harmless keeps it.
+        # `measure_refusal` is the number of tokens to generate for the refusal labels
+        # (harmful_z_label/harmless_z_label); it must be at least 2, and with 0 or 1
+        # no labels are produced (the label attributes are then None).
         if hasattr(self, "current_state"):
             logger.warning("Caching activations while using a context manager")
         if self.modified:
