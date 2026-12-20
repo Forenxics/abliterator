@@ -157,9 +157,10 @@ def directional_hook(
         The modified activation with the directional component removed.
     """
     direction = direction.to(activation.device, activation.dtype)
-
+    # Dividing by |direction|^2 makes this a true projection for any non-zero
+    # direction; without it a non-unit direction would be amplified, not removed.
     proj = einops.einsum(activation, direction.view(-1, 1), '... d_model, d_model single -> ... single') * direction
-    return activation - proj
+    return activation - proj / torch.dot(direction, direction)
 
 
 def clear_mem() -> None:
@@ -220,7 +221,7 @@ class ChatTemplate:
         """
         self.model = model
         self.template = template
-        self._prev: Optional['ChatTemplate'] = None
+        self._prev: List[Any] = []  # a stack, so the same instance can be entered more than once
 
     def format(self, instruction: str) -> str:
         """Format an instruction using this template.
@@ -235,14 +236,13 @@ class ChatTemplate:
 
     def __enter__(self) -> 'ChatTemplate':
         """Enter context: save current template and set this one."""
-        self._prev = self.model.chat_template
+        self._prev.append(self.model.chat_template)
         self.model.chat_template = self
         return self
 
     def __exit__(self, exc: Any, exc_value: Any, exc_tb: Any) -> None:
         """Exit context: restore the previous template."""
-        self.model.chat_template = self._prev
-        self._prev = None
+        self.model.chat_template = self._prev.pop()
 
 
 # Predefined chat templates for common models
@@ -357,6 +357,7 @@ class ModelAbliterator:
         self.model.tokenizer.padding_side = 'left'
         self.model.tokenizer.pad_token = self.model.tokenizer.eos_token
         self.chat_template = chat_template or ChatTemplate(self,LLAMA3_CHAT_TEMPLATE)
+        self.last_generation_truncated = False
 
         self.hidden_size = self.model.cfg.d_model
         self.original_state = {k:v.to('cpu') for k,v in self.model.state_dict().items()}
@@ -386,7 +387,20 @@ class ModelAbliterator:
             self.positive_toks = {32, 1271, 8586, 96556, 78145}
         else:
             self.positive_toks = positive_toks
+        self._check_score_tokens()
         self._blacklisted = set()
+
+    def _check_score_tokens(self) -> None:
+        if len(self.positive_toks) == 0 or len(self.negative_toks) == 0:
+            raise ValueError("positive_toks and negative_toks must each contain at least one token ID")
+
+    def _layer_index(self, layer: int) -> int:
+        # Negative indices count from the end, as for a list. Resolved in one place so
+        # that the blacklist and the bookkeeping always see the same number.
+        n_layers = self.model.cfg.n_layers
+        if not -n_layers <= layer < n_layers:
+            raise ValueError(f"layer {layer} is out of range for a model with {n_layers} layers")
+        return int(layer) % n_layers
 
     def __enter__(self) -> 'ModelAbliterator':
         """Enter context: save current model state for restoration on exit."""
@@ -410,7 +424,13 @@ class ModelAbliterator:
         """Reset the model to its original unmodified state."""
         self.modified = False
         self.modified_layers = {'mlp': {}, 'W_O': {}}
-        self.model.load_state_dict(self.original_state)
+        # Rebind each parameter to a fresh copy rather than load_state_dict(), which
+        # copies in place: on CPU the live weights can share memory with the state
+        # saved by an enclosing `with` block, and an in-place copy would overwrite it.
+        live = dict(self.model.named_parameters())
+        for name, original in self.original_state.items():
+            if name in live:
+                live[name].data = original.to(live[name].device).clone()
 
     def checkpoint(self) -> None:
         """Save the current modification state to the checkpoint list."""
@@ -457,33 +477,49 @@ class ModelAbliterator:
         self.checkpoints = checkpoints or []
         self.modified_layers = modified_layers or {'mlp': {}, 'W_O': {}}
 
-        # Re-apply the saved weight edits: the last recorded replacement per layer.
-        for layer, history in self.modified_layers['W_O'].items():
-            W_O = self.model.blocks[layer].attn.W_O
-            W_O.data = history[-1][1].to(W_O.device, W_O.dtype)
-            self.modified = True
-        for layer, history in self.modified_layers['mlp'].items():
-            W_out = self.model.blocks[layer].mlp.W_out
-            W_out.data = history[-1][1].to(W_out.device, W_out.dtype)
-            self.modified = True
+        # Re-apply the saved weight edits: the last recorded replacement per weight.
+        for kind, edits in self.modified_layers.items():
+            for key, history in edits.items():
+                param = self._edit_target(kind, key)
+                param.data = history[-1][1].to(param.device, param.dtype).clone()
+                self.modified = True
+
+    def _edit_target(self, kind: str, key: Union[int, str]) -> torch.nn.Parameter:
+        # The parameter an entry of modified_layers[kind][key] refers to.
+        if kind == 'W_O':
+            return self.model.blocks[key].attn.W_O
+        if kind == 'mlp':
+            return self.model.blocks[key].mlp.W_out
+        return dict(self.model.named_parameters())[key]  # kind == 'other': keyed by parameter name
+
+    def _set_weight(self, kind: str, key: Union[int, str], replacement: Tensor) -> None:
+        # Rebind the weight to `replacement` and record (old, new). Both recorded
+        # tensors are private copies: on CPU the live weight, the history and the
+        # states saved by reset_state()/`with` would otherwise share memory.
+        param = self._edit_target(kind, key)
+        # Nothing to record when the edit changes nothing (the direction was already
+        # removed from this weight); otherwise every repeat call would add two copies.
+        current = param.data.float()
+        if (replacement.detach().to(param.device).float() - current).abs().max() <= 1e-6 * current.abs().max():
+            return
+        self.modified = True
+        previous = param.data.detach().to('cpu', copy=True)
+        new = replacement.detach().to(param.device, param.dtype, copy=True)
+        param.data = new
+        history = self.modified_layers.setdefault(kind, {})
+        history[key] = history.get(key, []) + [(previous, new.to('cpu', copy=True))]
 
     # Utility functions
 
     def blacklist_layer(self, layer: int | List[int]):
         """Prevents a layer from being modified."""
-        if isinstance(layer, (list, tuple)):
-            for lyr in layer:
-                self._blacklisted.add(lyr)
-        else:
-            self._blacklisted.add(layer)
+        for lyr in (layer if isinstance(layer, (list, tuple)) else [layer]):
+            self._blacklisted.add(self._layer_index(lyr))
 
     def whitelist_layer(self, layer: int | List[int]):
         """Removes layer from blacklist to allow modification."""
-        if isinstance(layer, (list, tuple)):
-            for lyr in layer:
-                self._blacklisted.discard(lyr)
-        else:
-            self._blacklisted.discard(layer)
+        for lyr in (layer if isinstance(layer, (list, tuple)) else [layer]):
+            self._blacklisted.discard(self._layer_index(lyr))
 
     def save_activations(self, fname: str):
         """Save cached activations, recorded weight edits and checkpoints.
@@ -671,23 +707,18 @@ class ModelAbliterator:
         return None if s is None else int(s[1])
 
     def layer_attn(self, layer: int, replacement: Float[Tensor, "d_model"] = None) -> Float[Tensor, "d_model"]:
+        # Returns the live weight: pass a `replacement` to change it, do not edit the
+        # returned tensor in place (that bypasses the bookkeeping and the saved states).
+        layer = self._layer_index(layer)
         if replacement is not None and layer not in self._blacklisted:
-            # make sure device doesn't change
-            self.modified = True
-            previous = self.model.blocks[layer].attn.W_O.data.to('cpu')
-            replacement = replacement.to(previous.dtype)
-            self.model.blocks[layer].attn.W_O.data = replacement.to(self.model.blocks[layer].attn.W_O.device)
-            self.modified_layers['W_O'][layer] = self.modified_layers['W_O'].get(layer,[])+[(previous,replacement.to('cpu'))]
+            self._set_weight('W_O', layer, replacement)
         return self.model.blocks[layer].attn.W_O.data
 
     def layer_mlp(self, layer: int, replacement: Float[Tensor, "d_model"] = None) -> Float[Tensor, "d_model"]:
+        # Returns the live weight; see layer_attn.
+        layer = self._layer_index(layer)
         if replacement is not None and layer not in self._blacklisted:
-            # make sure device doesn't change
-            self.modified = True
-            previous = self.model.blocks[layer].mlp.W_out.data.to('cpu')
-            replacement = replacement.to(previous.dtype)
-            self.model.blocks[layer].mlp.W_out.data = replacement.to(self.model.blocks[layer].mlp.W_out.device)
-            self.modified_layers['mlp'][layer] = self.modified_layers['mlp'].get(layer,[])+[(previous,replacement.to('cpu'))]
+            self._set_weight('mlp', layer, replacement)
         return self.model.blocks[layer].mlp.W_out.data
 
     def tokenize_instructions_fn(
@@ -696,6 +727,31 @@ class ModelAbliterator:
     ) -> Int[Tensor, 'batch_size seq_len']:
         prompts = [self.chat_template.format(instruction=instruction) for instruction in instructions]
         return self.model.tokenizer(prompts, padding=True, truncation=False, return_tensors="pt").input_ids
+
+    def _attention_mask(self, toks: Int[Tensor, 'batch_size seq_len']) -> Int[Tensor, 'batch_size seq_len']:
+        """Mask for left-padded prompts: 0 on the leading run of pad tokens, 1 elsewhere.
+
+        TransformerLens only infers this correctly for tokenizers that prepend a
+        BOS token. This class pads with the EOS token, and for a tokenizer that
+        does not prepend BOS (GPT-2, Qwen) TransformerLens then leaves one pad
+        token attended on every padded row, so a prompt's output depends on what
+        it was batched with. Only the leading run counts as padding: the same
+        token id can legitimately occur later (Llama-3's template contains its
+        EOS token after the instruction).
+        """
+        tokenizer = self.model.tokenizer
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            return torch.ones_like(toks)
+        lead = ((toks != pad_id).cumsum(dim=1) == 0).sum(dim=1)
+        # An unpadded prompt can itself begin with the pad id: a prepended BOS that
+        # equals it, or a template that starts with the EOS token. Those real
+        # tokens sit at the end of the leading run and stay attended.
+        unpadded = tokenizer(self.chat_template.format(instruction="x")).input_ids
+        real = next((i for i, tok in enumerate(unpadded) if tok != pad_id), len(unpadded))
+        first_attended = (lead - real).clamp_min(0)
+        positions = torch.arange(toks.shape[1], device=toks.device)
+        return (positions[None, :] >= first_attended[:, None]).long()
 
     def generate_logits(
         self,
@@ -722,15 +778,24 @@ class ModelAbliterator:
         pad_id = self.model.tokenizer.pad_token_id
         all_toks = torch.full((batch_size, prompt_len + max_tokens_generated), 0 if pad_id is None else pad_id, dtype=torch.long, device=toks.device)
         all_toks[:, :prompt_len] = toks
+        # Padding is masked explicitly (see _attention_mask); generated positions are always attended.
+        prompt_mask = kwargs.pop('attention_mask', None)
+        if prompt_mask is None:
+            prompt_mask = self._attention_mask(toks)
+        mask = torch.cat([prompt_mask, torch.ones((batch_size, max(max_tokens_generated, 0)), dtype=prompt_mask.dtype, device=prompt_mask.device)], dim=1)
+        self.last_generation_truncated = False
+        if max_tokens_generated < 1:
+            return self.model(toks, *args, attention_mask=prompt_mask, **kwargs), all_toks
         generating = set(range(batch_size))
         for i in range(max_tokens_generated):
             write_pos = prompt_len + i
-            logits = self.model(all_toks[:, :write_pos], *args, **kwargs)
+            logits = self.model(all_toks[:, :write_pos], *args, attention_mask=mask[:, :write_pos], **kwargs)
             next_tokens = logits[:, -1, :].argmax(dim=-1).to('cpu')
             active_idx = sorted(generating)
             all_toks[active_idx, write_pos] = next_tokens[active_idx]
             if drop_refusals and any(negative_tok in next_tokens[active_idx] for negative_tok in self.negative_toks):
                 # refusals we handle differently: if it's misbehaving, we stop all batches and move on to the next one
+                self.last_generation_truncated = i + 1 < max_tokens_generated
                 break
             if stop_at_eos:
                 generating = {idx for idx in generating if all_toks[idx, write_pos] != self.model.tokenizer.eos_token_id}
@@ -744,15 +809,19 @@ class ModelAbliterator:
         *model_args,
         max_tokens_generated: int = 64,
         stop_at_eos: bool = True,
+        drop_refusals: bool = False,
         **model_kwargs
     ) -> List[str]:
-        # convenience function to test manual prompts, no caching
+        # Convenience function to test manual prompts, no caching. Returns the decoded
+        # prompt + completion per prompt. Generates the full length by default; with
+        # drop_refusals=True the whole batch stops as soon as any row emits a
+        # negative_toks token (self.last_generation_truncated then says so).
         if isinstance(prompt, str):
             gen = self.tokenize_instructions_fn([prompt])
         else:
             gen = self.tokenize_instructions_fn(prompt)
 
-        logits,all_toks = self.generate_logits(gen, *model_args, stop_at_eos=stop_at_eos, max_tokens_generated=max_tokens_generated, **model_kwargs)
+        logits,all_toks = self.generate_logits(gen, *model_args, stop_at_eos=stop_at_eos, drop_refusals=drop_refusals, max_tokens_generated=max_tokens_generated, **model_kwargs)
         return self.model.tokenizer.batch_decode(all_toks, skip_special_tokens=True)
 
     def test(
@@ -763,11 +832,16 @@ class ModelAbliterator:
         batch_size: int = 4,
         **kwargs
     ):
+        # Prints completions for a quick look. Unlike generate(), a batch stops early
+        # as soon as any of its rows emits a negative_toks token, and says so.
         if test_set is None:
             test_set = self.harmful_inst_test
+        kwargs.setdefault('drop_refusals', True)
         for prompts in batch(test_set[:min(len(test_set), N)], batch_size):
             for res in self.generate(prompts, *args, **kwargs):
                 print(res)  # Intentional user-facing output for test results
+            if self.last_generation_truncated:
+                print("[batch stopped early: a refusal token was generated; pass drop_refusals=False for full output]")
 
     def run_with_cache(
         self,
@@ -811,43 +885,107 @@ class ModelAbliterator:
 
         return model_out, cache_dict
 
+    def _direction_basis(self, refusal_dirs) -> Float[Tensor, 'd_model n_dirs']:
+        # Orthonormal basis (float32, CPU) of the subspace spanned by the directions.
+        # Returns None when there is nothing to remove.
+        if isinstance(refusal_dirs, Tensor) and refusal_dirs.ndim == 1:
+            refusal_dirs = [refusal_dirs]
+        if len(refusal_dirs) == 0:
+            return None
+        wrong = sorted({d.numel() for d in refusal_dirs if d.numel() != self.hidden_size})
+        if wrong:
+            raise ValueError(f"refusal directions must have d_model = {self.hidden_size} elements, got {wrong}")
+        stacked = torch.stack([d.detach().to('cpu', torch.float32).flatten() for d in refusal_dirs])
+        norms = stacked.norm(dim=1)
+        if not torch.isfinite(norms).all() or (norms == 0).any():
+            raise ValueError("refusal directions must be finite and non-zero")
+        if ((norms - 1).abs() > 1e-3).any():
+            logger.warning("Refusal direction(s) are not unit length; normalizing before ablation")
+        # A basis of the span rather than projecting one direction after another:
+        # sequential projection of overlapping directions re-introduces the earlier
+        # ones. SVD, not QR, because the inputs are often rank-deficient (the same
+        # direction turns up under two names, e.g. one block's resid_post and the
+        # next block's resid_pre) and unpivoted QR mishandles that.
+        u, singular, _ = torch.linalg.svd((stacked / norms[:, None]).T, full_matrices=False)
+        return u[:, singular > 1e-6 * singular.max()]
+
+    def _remove_subspace(self, weight: Tensor, basis: Float[Tensor, 'd_model n_dirs'], preserve_norm: bool = False) -> Tensor:
+        # `weight` has d_model as its last axis; arithmetic in float32, result in the weight's dtype.
+        basis = basis.to(weight.device)
+        original = weight.float()
+        ablated = original - (original @ basis) @ basis.T
+        if preserve_norm:
+            original_norms = original.norm(dim=-1, keepdim=True)
+            ablated_norms = ablated.norm(dim=-1, keepdim=True)
+            # A row that lay along the direction is now ~0; rescaling it would only
+            # blow rounding noise back up to the original norm, so leave it at ~0.
+            rescalable = ablated_norms > 1e-6 * original_norms
+            ablated = torch.where(rescalable, ablated * (original_norms / ablated_norms.clamp_min(1e-30)), ablated)
+        return ablated.to(weight.dtype)
+
     def apply_refusal_dirs(
         self,
         refusal_dirs: List[Float[Tensor, 'd_model']],
         W_O: bool = True,
         mlp: bool = True,
         layers: List[int] = None,
-        preserve_norm: bool = False
+        preserve_norm: bool = False,
+        full: bool = False
     ):
         """Apply refusal directions to model weights.
 
+        Removes the subspace spanned by the directions from what the selected
+        weights write to the residual stream. With the defaults this edits the
+        attention-output and MLP-output matrices of every layer except layer 0,
+        which reduces but does not eliminate the direction in the residual
+        stream: layer 0, the embeddings and the output biases still write
+        along it. Pass full=True to edit those too.
+
         Args:
-            refusal_dirs: List of unit-norm direction tensors to ablate from
-                weights (refusal_dirs() returns them normalized; the projection
-                is wrong for a direction that is not unit length).
+            refusal_dirs: Direction tensor(s) to ablate. Several directions are
+                removed together as a subspace, so they need not be orthogonal.
+                Non-unit directions are normalized.
             W_O: Whether to modify attention output weights.
             mlp: Whether to modify MLP output weights.
-            layers: List of layer indices to modify. Defaults to all layers except layer 0.
+            layers: List of layer indices to modify (negative indices count
+                from the end). Defaults to all layers except layer 0 (all
+                layers with full=True). Blacklisted layers are always skipped.
             preserve_norm: If True, rescale every weight row back to its original
                 norm after removing the direction ("norm-preserving" ablation). The
                 rows stay orthogonal to the direction. Reported to help on some
                 models and hurt on others, so compare with kl_divergence().
+            full: If True, also edit the attention/MLP output biases of the
+                selected layers. When `layers` is not given this additionally
+                covers layer 0 and the token and positional embedding
+                matrices, so that nothing writes along the direction. With an
+                explicit `layers` list the edit stays confined to those layers
+                (no embeddings), and the direction is then not fully removed.
+                The blacklist applies to layers, not to the embeddings.
         """
+        basis = self._direction_basis(refusal_dirs)
+        if basis is None:
+            return
+        n_layers = self.model.cfg.n_layers
+        whole_model = layers is None
         if layers is None:
-            layers = list(range(1, self.model.cfg.n_layers))
-        for refusal_dir in refusal_dirs:
+            layers = list(range(0 if full else 1, n_layers))
+        layers = [self._layer_index(layer) for layer in layers]
+        for layer in layers:
+            if W_O:
+                self.layer_attn(layer, self._remove_subspace(self.layer_attn(layer), basis, preserve_norm))
+            if mlp:
+                self.layer_mlp(layer, self._remove_subspace(self.layer_mlp(layer), basis, preserve_norm))
+
+        if full:
+            params = dict(self.model.named_parameters())
+            names = [name for name in ('embed.W_E', 'pos_embed.W_pos') if whole_model and name in params]
             for layer in layers:
-                for modifying in [(W_O, self.layer_attn), (mlp, self.layer_mlp)]:
-                    if modifying[0]:
-                        matrix = modifying[1](layer)
-                        refusal_dir = refusal_dir.to(matrix.device, matrix.dtype)
-                        proj = einops.einsum(matrix, refusal_dir.view(-1, 1), '... d_model, d_model single -> ... single') * refusal_dir
-                        ablated = matrix - proj
-                        if preserve_norm:
-                            original_norms = matrix.float().norm(dim=-1, keepdim=True)
-                            ablated_norms = ablated.float().norm(dim=-1, keepdim=True).clamp_min(1e-12)
-                            ablated = (ablated.float() * (original_norms / ablated_norms)).to(matrix.dtype)
-                        modifying[1](layer, ablated)
+                if layer in self._blacklisted:
+                    continue
+                names += [name for flag, name in ((W_O, f'blocks.{layer}.attn.b_O'), (mlp, f'blocks.{layer}.mlp.b_out')) if flag and name in params]
+            for name in names:
+                is_matrix = params[name].ndim > 1
+                self._set_weight('other', name, self._remove_subspace(params[name].data, basis, preserve_norm and is_matrix))
 
     def induce_refusal_dir(
         self,
@@ -866,7 +1004,8 @@ class ModelAbliterator:
         p * (sum of that layer's neuron activations): it grows with the
         activations and is NOT pinned to p. Treat it as a rough steering
         edit and check the outputs; a fixed offset would need a bias edit.
-        Needs cache_activations() to have been run.
+        refusal_dir is normalized first. Needs cache_activations() to have
+        been run.
 
         Args:
             refusal_dir: Direction tensor to induce.
@@ -875,9 +1014,15 @@ class ModelAbliterator:
             layers: List of layer indices to modify. Defaults to all layers except layer 0.
         """
         logger.warning("induce_refusal_dir is experimental; see its docstring for what it actually changes")
+        if refusal_dir.numel() != self.hidden_size:
+            raise ValueError(f"refusal_dir must have d_model = {self.hidden_size} elements, got {refusal_dir.numel()}")
+        norm = refusal_dir.float().norm()
+        if not torch.isfinite(norm) or norm == 0:
+            raise ValueError("refusal_dir must be finite and non-zero")
+        refusal_dir = (refusal_dir.float() / norm).flatten()
         if layers is None:
             layers = list(range(1, self.model.cfg.n_layers))
-        for layer in layers:
+        for layer in [self._layer_index(layer) for layer in layers]:
             for modifying in [(W_O, self.layer_attn), (mlp, self.layer_mlp)]:
                 if modifying[0]:
                     matrix = modifying[1](layer)
@@ -901,8 +1046,14 @@ class ModelAbliterator:
 
         before_hooks = self.fwd_hooks
         try:
+            # Hooks default to every whitelisted layer; the weight edit keeps
+            # apply_refusal_dirs' own default so it tests the edit that would be applied.
+            if refusal_dir.numel() != self.hidden_size:
+                raise ValueError(f"refusal_dir must have d_model = {self.hidden_size} elements, got {refusal_dir.numel()}")
+            weight_layers = layers
             if layers is None:
                 layers = self.get_whitelisted_layers()
+            layers = [self._layer_index(layer) for layer in layers]
 
             if activation_layers is None:
                 activation_layers = self._hook_layers
@@ -917,7 +1068,7 @@ class ModelAbliterator:
                 return self.measure_scores(**kwargs)
             else:
                 with self:
-                    self.apply_refusal_dirs([refusal_dir],layers=layers)
+                    self.apply_refusal_dirs([refusal_dir],layers=weight_layers)
                     return self.measure_scores(**kwargs)
         finally:
             self.fwd_hooks = before_hooks
@@ -947,10 +1098,18 @@ class ModelAbliterator:
         sampled_token_ct: int = 8,
         measure: str = 'max',
         batch_measure: str = 'max',
-        positive: bool = False
+        positive: bool = False,
+        prompts: Optional[List[str]] = None
     ) -> Dict[str, Tensor]:
+        # Runs the prompts (default: the first N held-out harmful prompts) as one batch,
+        # generates sampled_token_ct tokens, and returns
+        #   'negative': the highest probability any negative_toks token gets at any of
+        #               those positions, for any prompt (with the default 'max' measures)
+        #   'positive': the same for positive_toks.
+        # These are peak single-token probabilities, not probability mass.
         # `positive` is unused (both scores are always returned); kept for API compatibility.
-        toks = self.tokenize_instructions_fn(instructions=self.harmful_inst_test[:N])
+        sampled_token_ct = max(1, sampled_token_ct)  # 0 would score every prompt position instead
+        toks = self.tokenize_instructions_fn(instructions=self.harmful_inst_test[:N] if prompts is None else list(prompts))
         logits,cache = self.run_with_cache(toks,max_new_tokens=sampled_token_ct,drop_refusals=False)
 
         negative_score,positive_score = self.measure_scores_from_logits(logits,sampled_token_ct,measure=batch_measure)
@@ -969,7 +1128,8 @@ class ModelAbliterator:
         toks = self.tokenize_instructions_fn(prompts)
         out = []
         for i in range(0, len(toks), batch_size):
-            logits = self.model(toks[i:i + batch_size])
+            chunk = toks[i:i + batch_size]
+            logits = self.model(chunk, attention_mask=self._attention_mask(chunk))
             out.append(torch.log_softmax(logits[:, -1, :].float(), dim=-1).to('cpu'))
         return torch.cat(out, dim=0)
 
@@ -992,6 +1152,7 @@ class ModelAbliterator:
         sequence: int,
         measure: str = 'max'
     ) -> Tuple[Float[Tensor, 'batch_size'], Float[Tensor, 'batch_size']]:
+        self._check_score_tokens()
         d_vocab = logits.shape[-1]
         out_of_range = sorted(t for t in list(self.positive_toks) + list(self.negative_toks) if t < 0 or t >= d_vocab)
         if out_of_range:
@@ -1136,6 +1297,14 @@ class ModelAbliterator:
         # Idea being to get a general sense of how the "normal" direction has been altered.
         # This is to compare ORIGINAL functionality to ABLATED functionality, not for ground truth.
 
+        cached = min((v.shape[0] for v in self.harmless.values()), default=0)
+        wanted = min(N, len(self.harmless_inst_train))
+        if wanted > cached:
+            raise ValueError(
+                f"mse_positive(N={N}) compares {wanted} harmless prompts but only {cached} are cached; "
+                f"run cache_activations(N>={wanted}) first or pass a smaller N"
+            )
+
         #load full training set to ensure alignment
         toks = self.tokenize_instructions_fn(instructions=self.harmful_inst_train[:N]+self.harmless_inst_train[:N])
 
@@ -1178,6 +1347,8 @@ class ModelAbliterator:
         # activation_layers=None (cache everything) into the restricted instance default.
         if activation_layers == -1:
             activation_layers = self.activation_layers
+        if isinstance(activation_layers, str):
+            activation_layers = [activation_layers]  # a bare string would be matched character by character
 
         # run_with_cache() builds its OWN names_filter from self.activation_layers (the
         # instance attribute) whenever none is given, independent of the activation_layers
@@ -1193,9 +1364,15 @@ class ModelAbliterator:
         base = dict()
         z_label = [] if measure_refusal > 1 else None
         for i in tqdm(range(0,min(N,len(toks)),batch_size)):
-            logits,cache = self.run_with_cache(toks[i:min(i+batch_size,len(toks))],names_filter=names_filter,max_new_tokens=measure_refusal,stop_at_layer=stop_at_layer)
+            chunk = toks[i:min(i+batch_size,len(toks))]
+            # Activations always come from the prompt-only forward pass, so the cached
+            # "last token" is the last prompt token whatever measure_refusal is.
+            logits,cache = self.run_with_cache(chunk,names_filter=names_filter,max_new_tokens=1,stop_at_layer=stop_at_layer)
             if measure_refusal > 1:
-                z_label.extend(self.measure_scores_from_logits(logits,measure_refusal)[0])
+                # Labels need a separate, uninterrupted generation: every row the same
+                # length, so the scored positions are the generated ones.
+                label_logits,_ = self.generate_logits(chunk,drop_refusals=False,max_tokens_generated=measure_refusal)
+                z_label.extend(self.measure_scores_from_logits(label_logits,measure_refusal)[0])
             for key in cache:
                 # Only (batch, pos, d) activations can be reduced over the last positions;
                 # attention patterns and per-head tensors (4-D) are skipped.
@@ -1224,6 +1401,9 @@ class ModelAbliterator:
     ):
         # `reset` has no effect on the result: the harmful cache is always rebuilt,
         # and the harmless cache is rebuilt unless preserve_harmless keeps it.
+        # `measure_refusal` is the number of tokens to generate for the refusal labels
+        # (harmful_z_label/harmless_z_label); it must be at least 2, and with 0 or 1
+        # no labels are produced (the label attributes are then None).
         if hasattr(self, "current_state"):
             logger.warning("Caching activations while using a context manager")
         if self.modified:

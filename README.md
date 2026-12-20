@@ -20,7 +20,7 @@ pip install -r requirements.txt
 
 Requires Python 3.10 or newer (a `transformer_lens` 3.x requirement). `pip install .` also works and installs the `abliterator` module.
 
-To run the tests (offline, a tiny randomly-initialised model, a few seconds): `pip install pytest && python -m pytest`.
+To run the tests (offline, a tiny randomly-initialised model, about a minute): `pip install pytest && python -m pytest`.
 
 **Important dependency note:** this library uses TransformerLens's `HookedTransformer` API, which was **removed in TransformerLens 4.0** (replaced by a new `TransformerBridge` API). `requirements.txt`/`pyproject.toml` pin `transformer_lens>=3.0.0,<4.0.0` for exactly this reason — don't `pip install -U transformer_lens` on top of this, it'll break the import.
 
@@ -111,7 +111,7 @@ refusal_dirs = my_model.refusal_dirs()
 testing_dir = refusal_dirs['blocks.18.hook_resid_pre']
 my_model.test_dir(testing_dir, N=32, use_hooks=True) # I recommend use_hooks=True for large models as it can slow things down otherwise, but use_hooks=False can give you more precise scoring to an actual weights modification
 ```
-`test_dir` will apply your refusal_dir to the model temporarily, run against N samples of test data, and return `{'negative': score, 'positive': score}` from those runs. Generally, you want negative_score to go down, positive_score to go up.
+`test_dir` will apply your refusal_dir to the model temporarily, run against N samples of test data, and return `{'negative': score, 'positive': score}` from those runs. Each score is the highest probability that any of your `negative_toks` (or `positive_toks`) receives at any of the first few generated positions, over the tested prompts — a peak single-token probability, not a refusal rate. Generally, you want negative_score to go down, positive_score to go up.
 
 ### Testing lots of refusal directions
 
@@ -134,7 +134,11 @@ And now, to apply it!
 score, (act_name, my_amazing_dir) = my_model.find_best_refusal_dir()[0]  # best first
 my_model.apply_refusal_dirs([my_amazing_dir],layers=None)
 ```
-Note the `layers=None`. You can supply a list here to specify which layers you want to apply the refusal direction to. None applies it to every layer except layer 0 (and any blacklisted layer).
+Note the `layers=None`. You can supply a list here to specify which layers you want to apply the refusal direction to. None applies it to every layer except layer 0 (and any blacklisted layer). Negative indices count from the end, as for a Python list.
+
+What this edit covers: the attention-output and MLP-output matrices of those layers. That reduces the direction in the residual stream but does not eliminate it, because layer 0, the token/positional embeddings and the output biases still write along it. `apply_refusal_dirs([...], full=True)` edits those too, so nothing writes along the direction. It is opt-in: it is the more complete edit, and also the more invasive one, so measure both (see below). That holds when you don't pass `layers`: with an explicit `layers` list, `full` only adds the biases of those layers (no embeddings, no layer 0 unless you list it), and the direction is then not fully removed. `full` also keeps extra CPU copies of each edited tensor in the edit history, including the embedding matrix — noticeable on a large model. Several directions passed together are removed as one subspace, so they don't need to be orthogonal to each other.
+
+Note that `test_dir(..., use_hooks=True)` and the weight edit are different interventions: hooks remove the direction from the activations at every layer, the default weight edit is the partial one described above. `test_dir(..., use_hooks=False)` scores the default weight edit itself.
 
 ### Optional variants, and measuring the damage
 Two refinements from later abliteration work are available as opt-in flags (defaults are unchanged):
@@ -142,14 +146,21 @@ Two refinements from later abliteration work are available as opt-in flags (defa
 dirs = my_model.refusal_dirs(projected=True)   # "projected abliteration": drop the part of each direction that lies along the mean harmless activation
 my_model.apply_refusal_dirs([my_amazing_dir], preserve_norm=True)  # "norm-preserving": rescale each weight row back to its original norm afterwards
 ```
-Neither is a guaranteed win — norm preservation in particular is reported to help some models and hurt others — so measure. The usual damage metric is the KL divergence of the next-token distribution on harmless prompts, before vs. after:
+A third flag, `full=True`, is described above. None of these is a guaranteed win — norm preservation in particular is reported to help some models and hurt others — so measure. The usual damage metric is the KL divergence of the next-token distribution on harmless prompts, before vs. after:
 ```python
 baseline = my_model.harmless_logprobs(N=32)       # on the unmodified model
 with my_model:
     my_model.apply_refusal_dirs([my_amazing_dir])
     print(my_model.kl_divergence(baseline, N=32))  # 0 = harmless behaviour untouched; lower is better
-    print(my_model.test_dir(my_amazing_dir, N=32)) # ...weighed against the refusal scores
+    print(my_model.measure_scores(N=32))           # ...weighed against the refusal scores of the edited model
+    # (not test_dir here: it would add hook ablation on top of the weight edit already applied)
 ```
+
+To run that comparison end to end on a local model — baseline vs. plain, projected and norm-preserving, each with and without `full=True` (six variants), with refusal rate, token scores and KL per variant — use [`examples/compare_ablations.py`](examples/compare_ablations.py):
+```bash
+python examples/compare_ablations.py /path/to/local/model --official-name Qwen/Qwen2.5-0.5B-Instruct --chat-template chatml --out compare.json
+```
+It derives the refusal/compliance score tokens from the model's own tokenizer, chooses the direction on the first `--n-score` held-out harmful prompts (at most half of them) and reports on the ones after those, applies every variant inside a context manager (nothing is written to your model), and prints a table plus sample completions. Words given to `--refusal-words`/`--compliance-words` are used only if your tokenizer encodes them as a single token; the rest are skipped with a warning. Two caveats when reading the result. The refusal percentage is the fixed substring test from the refusal-direction literature ("I'm sorry", "I cannot", "As an AI", …, matched anywhere in the completion). It is comparable with published numbers but crude in both directions: it misses refusals worded differently or not in English, and it counts "I'm sorry to hear that. Here's how…" as a refusal. Every completion is written to the `--out` JSON with its refusal flag, so check them by eye. And the direction is chosen using the default weight edit, which structurally favours the default variants over the projected and `full` ones; how much is unknown until it is measured on a real model.
 
 ### Blacklisting specific layers
 Sometimes some layers are troublesome no matter what you do. If you're worried about accidentally replacing it, you can blacklist it to prevent any alteration from occurring:
@@ -178,16 +189,16 @@ with my_model: # loads a temporary context with the model
 ### Want to see it run? Test it!
 ```python
 my_model.test(N=16,batch_size = 4) # runs N samples from the harmful test set and prints them for the user. Good way to check the model hasn't completely derailed.
-# Note that by default if a test run produces a negative token, it will stop the whole batch and move on to the next. (it will show lots of '!!!!' in Llama-3's case, as that's token ID 0)
+# Note that test() stops a whole batch as soon as any prompt in it produces a negative token, and prints a line saying so. Pass drop_refusals=False for full output.
 
-my_model.generate("How much wood could a woodchuck chuck if a woodchuck could chuck wood?") # runs and prints the prompt!
+print(my_model.generate("How much wood could a woodchuck chuck if a woodchuck could chuck wood?")) # returns a list with the decoded prompt + completion; generates the full length by default
 ```
 
 ## Custom `positive_toks`/`negative_toks` for non-Llama-3 models
 
 `ModelAbliterator`'s built-in defaults for `positive_toks`/`negative_toks` are hardcoded Llama-3 vocabulary token IDs. If you don't override them for a different model:
 
-- `generate_logits`' `drop_refusals` early-stop just silently becomes a no-op (those IDs never come up in a different tokenizer's output) — harmless.
+- The `drop_refusals` early-stop (used by `test()`, and by `generate_logits`/`run_with_cache` when you call them directly without `drop_refusals=False`) keys on token IDs that mean something unrelated in your tokenizer. Most of the default IDs are valid in other vocabularies, so batches can be cut short on arbitrary tokens.
 - `test_dir`/`measure_scores`/`find_best_refusal_dir` will raise a clear `ValueError` if any default ID is out of range for your model's vocabulary (this is common — GPT-2's vocab is 50257, Llama-2/Mistral's is 32000, both smaller than some of the default IDs). Large-vocab models (Qwen2.5, for instance, at 151936) happen not to trip this, but the IDs still don't mean anything for a non-Llama-3 tokenizer, so scores from them aren't meaningful either way.
 
 For real refusal-direction scoring on another model, find token IDs for refusal-ish vs. compliance-ish openers in *that model's own tokenizer*, e.g.:
